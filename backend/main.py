@@ -2,6 +2,7 @@ from contextlib import asynccontextmanager
 import io
 from pathlib import Path
 
+from database import PredictionLog, SessionLocal, init_db
 from fastapi import FastAPI, File, HTTPException, UploadFile
 import numpy as np
 from PIL import Image, UnidentifiedImageError
@@ -47,10 +48,19 @@ class PredictionResponse(BaseModel):
   note: str
 
 
+class PredictionLogItem(BaseModel):
+  id: int
+  filename: str
+  predicted_class: str
+  confidence_score: float
+  created_at: str
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
   if not MODEL_PATH.exists():
     raise RuntimeError(f"Trained model not found at {MODEL_PATH}")
+  init_db()
   app.state.model = tf.keras.models.load_model(MODEL_PATH)
   yield
 
@@ -60,7 +70,7 @@ app = FastAPI(
     description=(
         "Backend API for classifying Aadhaar Cards, PAN Cards, and Marksheets."
     ),
-    version="0.2.0",
+    version="0.3.0",
     lifespan=lifespan,
 )
 
@@ -92,6 +102,22 @@ def _preprocess_image(image_bytes: bytes) -> np.ndarray:
   return tf.keras.applications.mobilenet_v2.preprocess_input(batch)
 
 
+def _save_prediction_log(
+    filename: str, predicted_class: str, confidence_score: float
+) -> None:
+  db = SessionLocal()
+  try:
+    record = PredictionLog(
+        filename=filename,
+        predicted_class=predicted_class,
+        confidence_score=confidence_score,
+    )
+    db.add(record)
+    db.commit()
+  finally:
+    db.close()
+
+
 @app.get("/health", response_model=HealthResponse)
 def health_check():
   return HealthResponse(status="ok", service="document-classifier-api")
@@ -101,10 +127,34 @@ def health_check():
 def model_info():
   return ModelInfoResponse(
       model_name="MobileNetV2",
-      model_version="0.2.0",
+      model_version="0.3.0",
       classes=CLASSES,
       status="loaded" if hasattr(app.state, "model") else "not_loaded",
   )
+
+
+@app.get("/predictions", response_model=list[PredictionLogItem])
+def list_predictions(limit: int = 20):
+  db = SessionLocal()
+  try:
+    rows = (
+        db.query(PredictionLog)
+        .order_by(PredictionLog.id.desc())
+        .limit(limit)
+        .all()
+    )
+    return [
+        PredictionLogItem(
+            id=row.id,
+            filename=row.filename,
+            predicted_class=row.predicted_class,
+            confidence_score=row.confidence_score,
+            created_at=row.created_at.isoformat(),
+        )
+        for row in rows
+    ]
+  finally:
+    db.close()
 
 
 @app.post("/upload", response_model=UploadResponse)
@@ -119,7 +169,7 @@ async def upload_document(file: UploadFile = File(...)):
   return UploadResponse(
       filename=filename,
       content_type=file.content_type,
-      message="File validated successfully (DB storage will be wired next).",
+      message="File validated successfully.",
   )
 
 
@@ -135,11 +185,14 @@ async def predict_document(file: UploadFile = File(...)):
   input_batch = _preprocess_image(content)
   probs = app.state.model.predict(input_batch, verbose=0)[0]
   pred_idx = int(np.argmax(probs))
-  confidence = float(probs[pred_idx])
+  label = MODEL_INDEX_TO_LABEL[pred_idx]
+  confidence = round(float(probs[pred_idx]), 4)
+
+  _save_prediction_log(filename, label, confidence)
 
   return PredictionResponse(
       filename=filename,
-      predicted_class=MODEL_INDEX_TO_LABEL[pred_idx],
-      confidence_score=round(confidence, 4),
-      note="Inference powered by MobileNetV2 (classifier.keras).",
+      predicted_class=label,
+      confidence_score=confidence,
+      note="Inference powered by MobileNetV2 (classifier.keras); logged to SQLite.",
   )
