@@ -1,90 +1,145 @@
-from fastapi import FastAPI, File, HTTPException, UploadFile
-from pydantic import BaseModel
+from contextlib import asynccontextmanager
+import io
+from pathlib import Path
 
-app = FastAPI(
-    title="AI-Powered Document Classification API",
-    description="Backend API for classifying Aadhaar Cards, PAN Cards, and Marksheets.",
-    version="0.1.0",
-)
+from fastapi import FastAPI, File, HTTPException, UploadFile
+import numpy as np
+from PIL import Image, UnidentifiedImageError
+from pydantic import BaseModel
+import tensorflow as tf
+
+BASE_DIR = Path(__file__).resolve().parent
+MODEL_PATH = BASE_DIR.parent / "model" / "classifier.keras"
+IMG_SIZE = (224, 224)
 
 ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 CLASSES = ["Aadhaar Card", "PAN Card", "Marksheet"]
+# Alphabetical order matching image_dataset_from_directory: ["aadhaar", "marksheet", "pan"]
+MODEL_INDEX_TO_LABEL = {
+    0: "Aadhaar Card",
+    1: "Marksheet",
+    2: "PAN Card",
+}
 
 
 class HealthResponse(BaseModel):
-    status: str
-    service: str
+  status: str
+  service: str
 
 
 class ModelInfoResponse(BaseModel):
-    model_name: str
-    model_version: str
-    classes: list[str]
-    status: str
+  model_name: str
+  model_version: str
+  classes: list[str]
+  status: str
 
 
 class UploadResponse(BaseModel):
-    filename: str
-    content_type: str | None
-    message: str
+  filename: str
+  content_type: str | None
+  message: str
 
 
 class PredictionResponse(BaseModel):
-    filename: str
-    predicted_class: str
-    confidence_score: float
-    note: str
+  filename: str
+  predicted_class: str
+  confidence_score: float
+  note: str
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+  if not MODEL_PATH.exists():
+    raise RuntimeError(f"Trained model not found at {MODEL_PATH}")
+  app.state.model = tf.keras.models.load_model(MODEL_PATH)
+  yield
+
+
+app = FastAPI(
+    title="AI-Powered Document Classification API",
+    description=(
+        "Backend API for classifying Aadhaar Cards, PAN Cards, and Marksheets."
+    ),
+    version="0.2.0",
+    lifespan=lifespan,
+)
+
+
+def _validate_extension(filename: str) -> str:
+  ext = "." + filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+  if ext not in ALLOWED_EXTENSIONS:
+    raise HTTPException(
+        status_code=400,
+        detail=(
+            "Unsupported file type. Please upload a .jpg, .jpeg, or .png file."
+        ),
+    )
+  return ext
+
+
+def _preprocess_image(image_bytes: bytes) -> np.ndarray:
+  try:
+    with Image.open(io.BytesIO(image_bytes)) as img:
+      resized_rgb = img.convert("RGB").resize(IMG_SIZE)
+  except UnidentifiedImageError as exc:
+    raise HTTPException(
+        status_code=400,
+        detail="Could not decode image file.",
+    ) from exc
+
+  arr = np.asarray(resized_rgb, dtype=np.float32)
+  batch = np.expand_dims(arr, axis=0)
+  return tf.keras.applications.mobilenet_v2.preprocess_input(batch)
 
 
 @app.get("/health", response_model=HealthResponse)
 def health_check():
-    return HealthResponse(status="ok", service="document-classifier-api")
+  return HealthResponse(status="ok", service="document-classifier-api")
 
 
 @app.get("/model-info", response_model=ModelInfoResponse)
 def model_info():
-    return ModelInfoResponse(
-        model_name="MobileNetV2 (planned)",
-        model_version="0.1.0-placeholder",
-        classes=CLASSES,
-        status="placeholder_loaded",
-    )
+  return ModelInfoResponse(
+      model_name="MobileNetV2",
+      model_version="0.2.0",
+      classes=CLASSES,
+      status="loaded" if hasattr(app.state, "model") else "not_loaded",
+  )
 
 
 @app.post("/upload", response_model=UploadResponse)
 async def upload_document(file: UploadFile = File(...)):
-    filename = file.filename or ""
-    ext = "." + filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
-    if ext not in ALLOWED_EXTENSIONS:
-        raise HTTPException(
-            status_code=400,
-            detail="Unsupported file type. Please upload a .jpg, .jpeg, or .png file.",
-        )
+  filename = file.filename or ""
+  _validate_extension(filename)
 
-    content = await file.read()
-    if len(content) == 0:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+  content = await file.read()
+  if len(content) == 0:
+    raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
-    return UploadResponse(
-        filename=filename,
-        content_type=file.content_type,
-        message="File validated successfully (DB storage will be wired next).",
-    )
+  return UploadResponse(
+      filename=filename,
+      content_type=file.content_type,
+      message="File validated successfully (DB storage will be wired next).",
+  )
 
 
 @app.post("/predict", response_model=PredictionResponse)
 async def predict_document(file: UploadFile = File(...)):
-    filename = file.filename or ""
-    ext = "." + filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
-    if ext not in ALLOWED_EXTENSIONS:
-        raise HTTPException(
-            status_code=400,
-            detail="Unsupported file type. Please upload a .jpg, .jpeg, or .png file.",
-        )
+  filename = file.filename or ""
+  _validate_extension(filename)
 
-    return PredictionResponse(
-        filename=filename,
-        predicted_class="Marksheet",
-        confidence_score=0.50,
-        note="Placeholder prediction active; replace with trained model inference.",
-    )
+  content = await file.read()
+  if len(content) == 0:
+    raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+  input_batch = _preprocess_image(content)
+  probs = app.state.model.predict(input_batch, verbose=0)[0]
+  pred_idx = int(np.argmax(probs))
+  confidence = float(probs[pred_idx])
+
+  return PredictionResponse(
+      filename=filename,
+      predicted_class=MODEL_INDEX_TO_LABEL[pred_idx],
+      confidence_score=round(confidence, 4),
+      note="Inference powered by MobileNetV2 (classifier.keras).",
+  )
