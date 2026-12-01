@@ -70,3 +70,4 @@ erDiagram
         string model_version
         datetime predicted_at
     }
+    ```
